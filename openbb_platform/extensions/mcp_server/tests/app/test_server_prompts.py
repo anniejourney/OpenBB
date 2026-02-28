@@ -37,7 +37,7 @@ def test_load_prompts_from_json(
     prompts_file = tmp_path / "prompts.json"
     prompts_file.write_text(json.dumps(prompts_data))
 
-    settings = MCPSettings(server_prompts_file=str(prompts_file))  # type: ignore
+    settings = MCPSettings(server_prompts_file=str(prompts_file), default_skills_dir=None)  # type: ignore
     fastapi_app = FastAPI()
 
     mock_processed_data = MagicMock()
@@ -84,7 +84,7 @@ def test_skip_invalid_prompts(
     prompts_file = tmp_path / "prompts.json"
     prompts_file.write_text(json.dumps(prompts_data))
 
-    settings = MCPSettings(server_prompts_file=str(prompts_file))  # type: ignore
+    settings = MCPSettings(server_prompts_file=str(prompts_file), default_skills_dir=None)  # type: ignore
     fastapi_app = FastAPI()
 
     mock_processed_data = MagicMock()
@@ -128,7 +128,7 @@ def test_skip_invalid_arguments_in_prompts(
     prompts_file = tmp_path / "prompts.json"
     prompts_file.write_text(json.dumps(prompts_data))
 
-    settings = MCPSettings(server_prompts_file=str(prompts_file))  # type: ignore
+    settings = MCPSettings(server_prompts_file=str(prompts_file), default_skills_dir=None)  # type: ignore
     fastapi_app = FastAPI()
 
     mock_processed_data = MagicMock()
@@ -179,7 +179,7 @@ async def test_execute_prompt_tool(
     prompts_file = tmp_path / "prompts.json"
     prompts_file.write_text(json.dumps(prompts_data))
 
-    settings = MCPSettings(server_prompts_file=str(prompts_file))  # type: ignore
+    settings = MCPSettings(server_prompts_file=str(prompts_file), default_skills_dir=None)  # type: ignore
     fastapi_app = FastAPI()
 
     mock_processed_data = MagicMock()
@@ -192,16 +192,15 @@ async def test_execute_prompt_tool(
     mock_tool_registry.return_value = mock_registry_instance
 
     mock_mcp_instance = MagicMock()
-    prompt_manager_mock = MagicMock()
-    prompt_manager_mock.render_prompt = AsyncMock()
-    mock_mcp_instance._prompt_manager = prompt_manager_mock
+    render_prompt_mock = AsyncMock()
+    mock_mcp_instance.render_prompt = render_prompt_mock
     mock_from_fastapi.return_value = mock_mcp_instance
 
     # We need to capture the function that gets decorated
     decorated_functions = {}
 
     def tool_decorator_factory(*args, **kwargs):
-        """Factory for creating tool decorators."""
+        """Create a decorator that records decorated tool functions."""
 
         def decorator(func):
             decorated_functions[func.__name__] = func
@@ -221,7 +220,7 @@ async def test_execute_prompt_tool(
     await execute_prompt_func(
         prompt_name="test_prompt_with_args", arguments={"arg1": "world"}
     )
-    mock_mcp_instance._prompt_manager.render_prompt.assert_called_with(
+    mock_mcp_instance.render_prompt.assert_called_with(
         name="test_prompt_with_args",
         arguments={"arg1": "world", "arg2": "default_value"},
     )
@@ -231,7 +230,7 @@ async def test_execute_prompt_tool(
         prompt_name="test_prompt_with_args",
         arguments={"arg1": "world", "arg2": "new_value"},
     )
-    mock_mcp_instance._prompt_manager.render_prompt.assert_called_with(
+    mock_mcp_instance.render_prompt.assert_called_with(
         name="test_prompt_with_args",
         arguments={"arg1": "world", "arg2": "new_value"},
     )

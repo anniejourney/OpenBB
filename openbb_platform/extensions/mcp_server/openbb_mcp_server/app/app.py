@@ -1,5 +1,7 @@
 """OpenBB MCP Server."""
 
+# pylint: disable=C0302, R0912, W0212
+
 import asyncio
 import json
 import os
@@ -12,11 +14,23 @@ from typing import Annotated, Any
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastmcp import FastMCP
-from fastmcp.prompts.prompt import FunctionPrompt, PromptArgument, PromptResult
-from fastmcp.server.openapi import (
+from fastmcp.prompts import PromptArgument, PromptResult
+from fastmcp.prompts.function_prompt import FunctionPrompt
+from fastmcp.server.providers.openapi import (
     OpenAPIResource,
     OpenAPIResourceTemplate,
     OpenAPITool,
+)
+from fastmcp.server.providers.skills import (
+    ClaudeSkillsProvider,
+    CodexSkillsProvider,
+    CopilotSkillsProvider,
+    CursorSkillsProvider,
+    GeminiSkillsProvider,
+    GooseSkillsProvider,
+    OpenCodeSkillsProvider,
+    SkillProvider,
+    SkillsDirectoryProvider,
 )
 from fastmcp.utilities.json_schema import compress_schema
 from fastmcp.utilities.logging import get_logger
@@ -44,6 +58,17 @@ from openbb_mcp_server.utils.fastapi import (
 )
 
 logger = get_logger(__name__)
+
+_VENDOR_SKILLS_PROVIDERS = {
+    "claude": ClaudeSkillsProvider,
+    "cursor": CursorSkillsProvider,
+    "vscode": CopilotSkillsProvider,
+    "copilot": CopilotSkillsProvider,
+    "codex": CodexSkillsProvider,
+    "gemini": GeminiSkillsProvider,
+    "goose": GooseSkillsProvider,
+    "opencode": OpenCodeSkillsProvider,
+}
 
 
 def _extract_brief_description(full_description: str) -> str:
@@ -106,6 +131,201 @@ def _build_runtime_middleware() -> list:
             expose_headers=["Mcp-Session-Id"],
         )
     ]
+
+
+def _setup_file_system_prompt(mcp: FastMCP, settings: MCPSettings) -> None:
+    """Set up system prompt from a file and expose it as a prompt and resource."""
+    system_prompt_content = _read_system_prompt_file(settings.system_prompt_file or "")
+
+    if not system_prompt_content:
+        return
+
+    def system_prompt_func() -> str:
+        """Return the configured system prompt."""
+        return system_prompt_content
+
+    mcp.add_prompt(
+        FunctionPrompt.from_function(
+            system_prompt_func,
+            name="system_prompt",
+            description="This is the system prompt for the MCP Server."
+            + " If you are an agent connected to this server,"
+            + " please read this carefully to understand how to interact with, and utilize, the MCP features."
+            + " This prompt provides essential guidance and usage instructions"
+            + " for effective use of the tools and resources provided by this server.",
+            tags={"system"},
+        )
+    )
+
+    if not mcp.instructions:
+        mcp.instructions = system_prompt_content
+
+    @mcp.resource("resource://system_prompt")
+    def system_prompt_resource() -> str:
+        """Return the system prompt resource content."""
+        return system_prompt_func()
+
+
+def _add_prompts_from_json(mcp: FastMCP, settings: MCPSettings) -> list:
+    """Load prompts from server_prompts_file, register them with mcp, and return the raw list."""
+    if not settings.server_prompts_file:
+        return []
+
+    try:
+        with open(settings.server_prompts_file, encoding="utf-8") as f:
+            prompts_json: list = json.load(f) or []
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error("Failed to load prompts from JSON file: %s", e)
+        return []
+
+    prompts_added: list = []
+    for prompt_def in prompts_json:
+        prompt_name = prompt_def.get("name", "")
+
+        if not prompt_name:
+            logger.error("Skipping prompt definition without a name: %s", prompt_def)
+            continue
+
+        prompt_description = prompt_def.get("description", "")
+
+        if not prompt_description:
+            logger.error(
+                "Skipping prompt definition without a description: %s", prompt_def
+            )
+            continue
+
+        prompt_content = prompt_def.get("content", "")
+
+        if not prompt_content:
+            logger.error("Skipping prompt definition without content: %s", prompt_def)
+            continue
+
+        if not isinstance(prompt_content, str):
+            logger.error(
+                "Skipping prompt definition with invalid content type. Expected string, got: %s",
+                prompt_def,
+            )
+            continue
+
+        prompt_arguments_def = prompt_def.get("arguments", [])
+        arguments: list = []
+
+        if prompt_arguments_def:
+            for arg in prompt_arguments_def:
+                try:
+                    validated_arg = ArgumentDefinitionModel(**arg).model_dump(
+                        exclude_none=True
+                    )
+                    arguments.append(
+                        PromptArgument(
+                            name=validated_arg["name"],
+                            description=validated_arg["description"],
+                            required="default" not in validated_arg,
+                        )
+                    )
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.error(
+                        "Skipping argument definition in server prompt, %s, due to error: %s\nDefinition: %s",
+                        prompt_name,
+                        e,
+                        arg,
+                    )
+                    continue
+
+        prompt_tags = prompt_def.get("tags", [])
+        tags = set(prompt_tags) if isinstance(prompt_tags, (list, set)) else set()
+        tags.add("server")
+        mcp.add_prompt(
+            StaticPrompt(
+                name=prompt_name,
+                description=prompt_description,
+                content=prompt_content,
+                arguments=arguments if arguments else None,
+                tags=tags,
+            )
+        )
+        prompts_added.append(prompt_name)
+
+    logger.info("Successfully added %d server prompts.", len(prompts_added))
+
+    return prompts_json
+
+
+def _add_inline_prompts(mcp: FastMCP, prompt_definitions: list) -> None:
+    """Register inline prompts from route configurations with mcp."""
+    inline_prompts_added: list = []
+    for prompt_def in prompt_definitions:
+        try:
+            prompt_name = prompt_def["name"]
+            prompt_description = prompt_def["description"]
+            prompt_content = prompt_def["content"]
+            prompt_arguments_def = prompt_def.get("arguments", [])
+            prompt_tags = prompt_def.get("tags", [])
+            tool = prompt_def.get("tool", "")
+
+            tags = set(prompt_tags) if isinstance(prompt_tags, (list, set)) else set()
+            tags.add("route-specific")
+            tags.add(tool)
+
+            arguments = [
+                PromptArgument(
+                    name=arg["name"],
+                    description=arg.get("description"),
+                    required="default" not in arg,
+                )
+                for arg in prompt_arguments_def
+            ]
+
+            mcp.add_prompt(
+                StaticPrompt(
+                    name=prompt_name,
+                    description=prompt_description,
+                    arguments=arguments,
+                    tags=tags,
+                    content=prompt_content,
+                )
+            )
+            inline_prompts_added.append(prompt_name)
+
+        except (KeyError, TypeError) as e:
+            logger.warning(
+                "Skipping invalid prompt definition due to error: %s\nDefinition: %s",
+                e,
+                prompt_def,
+            )
+            continue
+
+    if inline_prompts_added:
+        logger.info("Successfully added %d inline prompts.", len(inline_prompts_added))
+
+
+def _add_skills_default_prompt(mcp: FastMCP) -> None:
+    """Register a default skills-awareness system prompt when no file prompt is configured."""
+    _default_system_content = (
+        "This server includes bundled skill guides that teach you how to "
+        "use advanced OpenBB Platform capabilities. "
+        "Use list_resources() to discover available skills at skill://<name>/SKILL.md URIs."
+    )
+
+    def _default_system_prompt() -> str:
+        """Return default system prompt content."""
+        return _default_system_content
+
+    mcp.add_prompt(
+        FunctionPrompt.from_function(
+            _default_system_prompt,
+            name="system_prompt",
+            description=(
+                "System prompt with guidance on discovering and using this server's bundled skills and tools."
+            ),
+            tags={"system"},
+        )
+    )
+
+    if not mcp.instructions:
+        mcp.instructions = _default_system_content
+
+    logger.info("Added default system prompt with skill awareness nudge.")
 
 
 # pylint: disable=R0914,R0915
@@ -256,17 +476,14 @@ def create_mcp_server(
         # Enable/disable: per-route override first, then category defaults
         enable_override = mcp_cfg.get("enable")
         if isinstance(enable_override, bool):
-            if enable_override:
-                component.enable()
-            else:
-                component.disable()
+            should_enable = enable_override
         elif "all" in settings.default_tool_categories or any(
             tag in settings.default_tool_categories
             for tag in getattr(component, "tags", set())
         ):
-            component.enable()
+            should_enable = True
         else:
-            component.disable()
+            should_enable = False
 
         # Resource-specific mime type
         if isinstance(component, OpenAPIResource):
@@ -281,6 +498,7 @@ def create_mcp_server(
                 subcategory=subcategory,
                 tool_name=component.name,
                 tool=component,
+                enabled=should_enable,
             )
 
     # Extract httpx_client_kwargs from settings/kwargs if available
@@ -299,168 +517,57 @@ def create_mcp_server(
         **fastmcp_kwargs,
     )
 
+    # Sync initial enabled/disabled state to FastMCP v3 server-level visibility transforms
+    all_registered = set(tool_registry._by_name.keys())  # noqa: SLF001
+    initially_disabled = all_registered - tool_registry._enabled_names  # noqa: SLF001
+    if initially_disabled:
+        mcp.disable(names=initially_disabled)
+    tool_registry.set_mcp(mcp)
+
     # Add system prompt if configured
     if settings.system_prompt_file:
-        system_prompt_content = _read_system_prompt_file(settings.system_prompt_file)
-        if system_prompt_content:
-
-            def system_prompt_func() -> str:
-                """System prompt for the OpenBB MCP server."""
-                return system_prompt_content
-
-            mcp.add_prompt(
-                FunctionPrompt.from_function(
-                    system_prompt_func,
-                    name="system_prompt",
-                    description="This is the system prompt for the MCP Server."
-                    + " If you are an agent connected to this server,"
-                    + " please read this carefully to understand how to interact with, and utilize, the MCP features."
-                    + " This prompt provides essential guidance and usage instructions"
-                    + " for effective use of the tools and resources provided by this server.",
-                    tags={"system"},
-                )
-            )
-
-            @mcp.resource("resource://system_prompt")
-            def system_prompt_resource() -> str:
-                """System prompt resource for the MCP Server."""
-                return system_prompt_func()
+        _setup_file_system_prompt(mcp, settings)
 
     # Load the prompts json file, if added to the settings configuration.
-    prompts_json: list = []
-
-    if settings.server_prompts_file:
-        try:
-            with open(settings.server_prompts_file, encoding="utf-8") as f:
-                prompts_json = json.load(f) or []
-        except Exception as e:  # pylint: disable=broad-except
-            logger.error("Failed to load prompts from JSON file: %s", e)
-
-    if prompts_json:
-        prompts_added: list = []
-        for prompt_def in prompts_json:
-            prompt_name = prompt_def.get("name", "")
-
-            if not prompt_name:
-                logger.error(
-                    "Skipping prompt definition without a name: %s", prompt_def
-                )
-                continue
-
-            prompt_description = prompt_def.get("description", "")
-
-            if not prompt_description:
-                logger.error(
-                    "Skipping prompt definition without a description: %s",
-                    prompt_def,
-                )
-                continue
-
-            prompt_content = prompt_def.get("content", "")
-
-            if not prompt_content:
-                logger.error(
-                    "Skipping prompt definition without content: %s",
-                    prompt_def,
-                )
-                continue
-
-            if prompt_content and not isinstance(prompt_content, str):
-                logger.error(
-                    "Skipping prompt definition with invalid content type. Expected string, got: %s",
-                    prompt_def,
-                )
-                continue
-
-            prompt_arguments_def = prompt_def.get("arguments", [])
-            arguments: list = []
-
-            if prompt_arguments_def:
-                for arg in prompt_arguments_def:
-                    try:
-                        # Validate the argument definition
-                        validated_arg = ArgumentDefinitionModel(**arg).model_dump(
-                            exclude_none=True
-                        )
-                        arguments.append(
-                            PromptArgument(
-                                name=validated_arg["name"],
-                                description=validated_arg["description"],
-                                required="default" not in validated_arg,
-                            )
-                        )
-                    except Exception as e:
-                        logger.error(
-                            "Skipping argument definition in server prompt, %s, due to error: %s\nDefinition: %s",
-                            prompt_name,
-                            e,
-                            arg,
-                        )
-                        continue
-
-            prompt_tags = prompt_def.get("tags", [])
-            tags = set(prompt_tags) if isinstance(prompt_tags, (list, set)) else set()
-            tags.add("server")
-            static_prompt = StaticPrompt(
-                name=prompt_name,
-                description=prompt_description,
-                content=prompt_content,
-                arguments=arguments if arguments else None,
-                tags=tags,
-            )
-            mcp.add_prompt(static_prompt)
-            prompts_added.append(prompt_name)
-
-        logger.info("Successfully added %d server prompts.", len(prompts_added))
+    prompts_json = _add_prompts_from_json(mcp, settings)
 
     # Add inline prompts from route configurations
-    inline_prompts_added: list = []
-    for prompt_def in processed_data.prompt_definitions:
-        try:
-            prompt_name = prompt_def["name"]
-            prompt_description = prompt_def["description"]
-            prompt_content = prompt_def["content"]
-            prompt_arguments_def = prompt_def.get("arguments", [])
-            prompt_tags = prompt_def.get("tags", [])
-            tool = prompt_def.get("tool", "")
+    _add_inline_prompts(mcp, processed_data.prompt_definitions)
 
-            # Ensure tags are a set
-            tags = set(prompt_tags) if isinstance(prompt_tags, (list, set)) else set()
-            tags.add("route-specific")
-            tags.add(tool)
-
-            # Convert argument definitions to PromptArgument objects
-            arguments = [
-                PromptArgument(
-                    name=arg["name"],
-                    description=arg.get("description"),
-                    required="default" not in arg,
+    # Load bundled skills via SkillsDirectoryProvider
+    _bundled_skills_loaded = False
+    if settings.default_skills_dir:
+        skills_dir = Path(settings.default_skills_dir)
+        if skills_dir.is_dir():
+            mcp.add_provider(
+                SkillsDirectoryProvider(
+                    roots=skills_dir,
+                    reload=settings.skills_reload,
                 )
-                for arg in prompt_arguments_def
-            ]
-
-            # Create and register the static prompt
-            static_prompt = StaticPrompt(
-                name=prompt_name,
-                description=prompt_description,
-                arguments=arguments,
-                tags=tags,
-                content=prompt_content,
-                enabled=True,
             )
-            mcp.add_prompt(static_prompt)
-            inline_prompts_added.append(prompt_name)
+            _bundled_skills_loaded = True
+            logger.info("Loaded bundled skills from '%s'", skills_dir)
 
-        except (KeyError, TypeError) as e:
-            logger.warning(
-                "Skipping invalid prompt definition due to error: %s\nDefinition: %s",
-                e,
-                prompt_def,
-            )
-            continue
+    # Load user-configured vendor skill providers
+    if settings.skills_providers:
+        for provider_name in settings.skills_providers:
+            key = provider_name.lower().strip()
+            provider_cls = _VENDOR_SKILLS_PROVIDERS.get(key)
+            if provider_cls:
+                mcp.add_provider(provider_cls(reload=settings.skills_reload))
+                logger.info("Loaded vendor skills provider: '%s'", key)
+            else:
+                logger.warning(
+                    "Unknown skills provider '%s'. Supported: %s",
+                    key,
+                    ", ".join(_VENDOR_SKILLS_PROVIDERS),
+                )
 
-    if inline_prompts_added:
-        logger.info("Successfully added %d inline prompts.", len(inline_prompts_added))
+    # If any skills were loaded and no custom system prompt is configured,
+    # add a brief default system prompt nudging agents to discover them.
+    _skills_loaded = _bundled_skills_loaded or bool(settings.skills_providers)
+    if _skills_loaded and not settings.system_prompt_file:
+        _add_skills_default_prompt(mcp)
 
     # Admin/discovery tools if enabled
     if settings.enable_tool_discovery:
@@ -516,7 +623,7 @@ def create_mcp_server(
                 return [
                     ToolInfo(
                         name=name,
-                        active=tool.enabled,
+                        active=tool_registry.is_enabled(name),
                         description=_extract_brief_description(tool.description or ""),
                     )
                     for name, tool in sorted(tools_dict.items())
@@ -527,7 +634,7 @@ def create_mcp_server(
             return [
                 ToolInfo(
                     name=name,
-                    active=tool.enabled,
+                    active=tool_registry.is_enabled(name),
                     description=_extract_brief_description(tool.description or ""),
                 )
                 for name, tool in sorted(tools_dict.items())
@@ -556,11 +663,10 @@ def create_mcp_server(
     @mcp.tool(tags={"prompt"})
     async def list_prompts() -> list:
         """List all available prompts."""
-        prompts = await mcp.get_prompts()
+        prompts = await mcp.list_prompts()
 
         return [
-            {"name": p.name, "tags": p.tags, "arguments": p.arguments}
-            for p in prompts.values()
+            {"name": p.name, "tags": p.tags, "arguments": p.arguments} for p in prompts
         ]
 
     @mcp.tool(tags={"prompt"})
@@ -605,15 +711,182 @@ def create_mcp_server(
                 ):
                     processed_args[arg_name] = arg_def["default"]
 
-            return await mcp._prompt_manager.render_prompt(  # pylint: disable=protected-access
+            return await mcp.render_prompt(
                 name=prompt_name, arguments=processed_args
             )  # type: ignore
 
-        return (
-            await mcp._prompt_manager.render_prompt(  # pylint: disable=protected-access
-                name=prompt_name, arguments=arguments
-            )
+        return await mcp.render_prompt(
+            name=prompt_name, arguments=arguments
         )  # type: ignore
+
+    # Resource discovery tools
+    @mcp.tool(tags={"resource"})
+    async def list_resources() -> list:
+        """List all available MCP resources.
+
+        Returns a list of resource metadata including URIs, names,
+        descriptions, and MIME types. Use read_resource to fetch content.
+        """
+        resources = await mcp.list_resources()
+        return [
+            {
+                "uri": str(r.uri),
+                "name": r.name,
+                "description": r.description,
+                "mime_type": r.mime_type,
+            }
+            for r in resources
+        ]
+
+    @mcp.tool(tags={"resource"})
+    async def read_resource(
+        uri: Annotated[
+            str,
+            Field(
+                description="The URI of the resource to read (e.g. 'resource://system_prompt' or 'skill://develop_extension/SKILL.md')."
+            ),
+        ],
+    ) -> list:
+        """Read the content of a specific MCP resource by URI."""
+        result = await mcp.read_resource(uri)
+        return [
+            {
+                "uri": uri,
+                "mime_type": c.mime_type or "text/plain",
+                "text": c.content if isinstance(c.content, str) else None,
+            }
+            for c in result.contents
+        ]
+
+    @mcp.tool(tags={"resource", "admin"})
+    async def install_skill(
+        skill_name: Annotated[
+            str,
+            Field(
+                description=(
+                    "Name of the skill (used as the directory name). "
+                    "Must be a valid directory name (lowercase, underscores)."
+                ),
+            ),
+        ],
+        files: Annotated[
+            dict[str, str],
+            Field(
+                description=(
+                    "Dictionary of filename -> content for the skill directory. "
+                    "Must include 'SKILL.md' as the main file. "
+                    "May include supporting files such as templates, examples, "
+                    "or configuration snippets (e.g. 'pyproject.toml.template', 'example.py')."
+                ),
+            ),
+        ],
+        target: Annotated[
+            str,
+            Field(
+                description=(
+                    "Target skills provider to install into. "
+                    "Use 'bundled' for the server's built-in skills directory, "
+                    "or a vendor name: "
+                    + ", ".join(f"'{k}'" for k in _VENDOR_SKILLS_PROVIDERS)
+                    + "."
+                ),
+            ),
+        ] = "bundled",
+    ) -> dict:
+        """Install a skill (SKILL.md + supporting files) into a SkillsDirectoryProvider.
+
+        Creates the skill directory if needed, writes all files,
+        and registers the new skill with the target provider so it becomes
+        immediately available via list_resources / read_resource.
+        """
+        if "SKILL.md" not in files:
+            raise ValueError(
+                "The 'files' dict must include a 'SKILL.md' entry as the main skill file."
+            )
+
+        # Find the target SkillsDirectoryProvider
+        target_key = target.lower().strip()
+        target_provider: SkillsDirectoryProvider | None = None
+
+        for provider in mcp.providers:
+            if not isinstance(provider, SkillsDirectoryProvider):
+                continue
+
+            if target_key == "bundled":
+                if settings.default_skills_dir:
+                    bundled_root = Path(settings.default_skills_dir).resolve()
+                    if bundled_root in provider._roots:  # noqa: SLF001
+                        target_provider = provider
+                        break
+            else:
+                vendor_cls = _VENDOR_SKILLS_PROVIDERS.get(target_key)
+                if vendor_cls and isinstance(provider, vendor_cls):
+                    target_provider = provider
+                    break
+
+        if target_provider is None:
+            available = ["bundled"]
+            for p in mcp.providers:
+                for vendor_name, vendor_cls in _VENDOR_SKILLS_PROVIDERS.items():
+                    if isinstance(p, vendor_cls):
+                        available.append(vendor_name)
+            raise ValueError(
+                f"Target provider '{target}' not found or not loaded. "
+                f"Available targets: {', '.join(available)}"
+            )
+
+        if not target_provider._roots:  # noqa: SLF001
+            raise ValueError(
+                f"Target provider '{target}' has no configured root directories."
+            )
+
+        # Use the first root directory for writing
+        root_dir = target_provider._roots[0]  # noqa: SLF001
+        skill_dir = root_dir / skill_name
+
+        # Create the directory and write all files
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        written_files: list[str] = []
+        for filename, content in files.items():
+            file_path = skill_dir / filename
+            # Create subdirectories if the filename contains path separators
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text(content, encoding="utf-8")
+            written_files.append(filename)
+
+        # Register the new skill with the provider
+        already_loaded = {
+            p._skill_path.name  # noqa: SLF001
+            for p in target_provider.providers
+            if hasattr(p, "_skill_path")
+        }
+
+        if skill_name not in already_loaded:
+            new_skill_provider = SkillProvider(skill_path=skill_dir)
+            target_provider.providers.append(new_skill_provider)
+            action = "Installed"
+        else:
+            # Skill already exists — re-discover to pick up changed content
+            target_provider._discover_skills()  # noqa: SLF001
+            action = "Updated"
+
+        logger.info(
+            "%s skill '%s' (%d files) in %s provider (root: %s)",
+            action,
+            skill_name,
+            len(written_files),
+            target,
+            root_dir,
+        )
+
+        return {
+            "status": action.lower(),
+            "skill_name": skill_name,
+            "target": target,
+            "path": str(skill_dir),
+            "files_written": written_files,
+            "uri": f"skill://{skill_name}/SKILL.md",
+        }
 
     return mcp
 

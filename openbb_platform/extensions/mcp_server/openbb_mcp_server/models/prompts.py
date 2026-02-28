@@ -3,7 +3,7 @@
 from typing import Any
 
 from fastmcp.exceptions import PromptError
-from fastmcp.prompts.prompt import Prompt
+from fastmcp.prompts import Prompt
 from mcp.types import PromptMessage, TextContent
 
 
@@ -28,7 +28,9 @@ class StaticPrompt(Prompt):
                 raise PromptError(f"Missing required arguments: {missing}")
 
         try:
-            rendered_content = self.content.format(**args)
+            rendered_content = (
+                self.content.format(**args) if self.arguments or args else self.content
+            )
             return [
                 PromptMessage(
                     role="user", content=TextContent(type="text", text=rendered_content)
